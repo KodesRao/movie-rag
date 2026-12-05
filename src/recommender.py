@@ -28,9 +28,10 @@ COUNTRY = "MY"  # Malaysia, for where-to-watch
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
 
 # Facts about the data, read once so the messages stay correct after any data update
-_years = pd.read_csv(ROOT / "data/movies_clean.csv", usecols=["year"])["year"]
-LATEST_YEAR = int(_years.max())
-MOVIE_COUNT = len(_years)
+# A small title table (id, title, year, votes) for exact-name lookups
+CATALOG = pd.read_csv(ROOT / "data/movies_clean.csv", usecols=["tmdb_id", "title", "year", "vote_count"])
+LATEST_YEAR = int(CATALOG["year"].max())
+MOVIE_COUNT = len(CATALOG)
 
 # ---------- Block 3: Connect the LLM and load the index (once) ----------
 # On a cloud server the index isn't in the GitHub repo (too big), so download it
@@ -65,6 +66,10 @@ class MovieQuery(BaseModel):
     movie_title: Optional[str] = Field(
         None, description="If the user asks about ONE specific movie (e.g. 'tell me about Titanic'), its title. Otherwise empty."
     )
+    title_words: Optional[str] = Field(
+        None, description="Words from a movie title, franchise or series the user names (e.g. 'Avengers', "
+                          "'Harry Potter', 'Toy Story'). Empty for 'movies like X' and for moods or genres."
+    )
     non_english: bool = Field(
         False, description="True if the user asks for non-English films, e.g. Korean, Bollywood, Japanese, French"
     )
@@ -94,6 +99,8 @@ FILTER_PROMPT = PromptTemplate(
     "e.g. 'feel-good' -> 'uplifting heartwarming story with a happy ending', "
     "'funny action' -> 'action-packed comedy with jokes and fights'.\n"
     "- Questions about one specific movie ('tell me about Titanic') ARE movie requests: put the title in movie_title.\n"
+    "- If the user names a title, franchise or series to get recommendations from (e.g. 'Avenger', 'Harry Potter films'), "
+    "put those words in title_words. Not for 'movies like X'.\n"
     "- If the user asks for non-English films (Korean, Bollywood, anime...), set non_english to true "
     "and still fill genres and search_text.\n"
     "- Set is_movie_request to false only if the message is not about movies at all.\n"
@@ -111,6 +118,8 @@ ANSWER_PROMPT = PromptTemplate(
     "- Use only facts given in the list (plot, director, cast, rating, where to watch). "
     "Do not add outside facts, quotes or reviews.\n"
     "- Write the answer directly. Do not describe your reasoning, and apologise at most once.\n"
+    "- The list is only the top search results, not the whole database. "
+    "Never say the database or list lacks something.\n"
     "- Skip any movie that clearly does not fit the request.\n"
     "- For each pick write: **Title (year)**, rating, one sentence on why it fits, and where to watch.\n"
     "- If there is a note above, start with it in one short sentence.\n"
@@ -129,19 +138,21 @@ DETAILS_PROMPT = PromptTemplate(
     "The user asked: {question}\n"
     "The movie from our database:\n"
     "{movie}\n"
-    "Other films with the same title: {others}\n\n"
+    "Other films with a similar title: {others}\n\n"
     "Rules:\n"
     "- Describe this movie using only the facts given: title, year, genres, director, main cast, plot, "
     "rating and where to watch.\n"
     "- Do not add outside facts, trivia, quotes or reviews.\n"
-    "- If there are other films with the same title, mention them in one short line at the end.\n"
+    "- If there are other films with a similar title, mention them in one short line at the end.\n"
     "- Keep it short and friendly, and end by asking if they want similar movies."
 )
 
 
 # ---------- Block 6: Form -> filter rules ----------
-def to_filters(q):
+def to_filters(q, only_ids=None):
     rules = []
+    if only_ids:
+        rules.append(MetadataFilter(key="tmdb_id", value=only_ids, operator=FilterOperator.IN))
     for g in q.genres:
         rules.append(MetadataFilter(key="genre_" + g.lower().replace(" ", "_"), value=1))
     if q.min_year:
@@ -155,13 +166,44 @@ def to_filters(q):
 
 # ---------- Block 7: Search (with fallback + sort by rating) ----------
 def retrieve(q, question):
+    """Meaning search: filters first, then the closest plots."""
     retriever = index.as_retriever(similarity_top_k=15, filters=to_filters(q))
     return retriever.retrieve(q.search_text or question)
+
+
+def title_ids(words, limit=10):
+    """Name search: ids of movies whose title contains the words, best-known first."""
+    words = words.strip().lower()
+    titles = CATALOG["title"].str.lower()
+    exact = CATALOG[titles == words]
+    found = exact if len(exact) else CATALOG[titles.str.contains(words, regex=False)]
+    found = found.sort_values("vote_count", ascending=False).head(limit)
+    return [int(i) for i in found["tmdb_id"]]
+
+
+def fetch_by_ids(ids, q=None, text=""):
+    """Get the movie cards for these ids (still applying any filters in the form)."""
+    if not ids:
+        return []
+    filters = to_filters(q, only_ids=ids) if q else MetadataFilters(
+        filters=[MetadataFilter(key="tmdb_id", value=ids, operator=FilterOperator.IN)])
+    hits = index.as_retriever(similarity_top_k=len(ids), filters=filters).retrieve(text or "movie")
+    order = {i: n for n, i in enumerate(ids)}
+    return sorted(hits, key=lambda r: order.get(r.metadata["tmdb_id"], 99))
 
 
 def understand(question):
     """The LLM fills the MovieQuery form."""
     return llm.structured_predict(MovieQuery, FILTER_PROMPT, question=question)
+
+
+def search_both(q, question, top_k):
+    """Hybrid search: named titles first (by name), then the best meaning matches (by rating)."""
+    named = fetch_by_ids(title_ids(q.title_words), q, q.title_words) if q.title_words else []
+    meaning = sorted(retrieve(q, question), key=lambda r: r.metadata["rating"], reverse=True)
+    seen = {r.metadata["tmdb_id"] for r in named}
+    meaning = [r for r in meaning if r.metadata["tmdb_id"] not in seen]
+    return (named + meaning)[:top_k]
 
 
 def find_movies(q, question, top_k=5):
@@ -170,33 +212,31 @@ def find_movies(q, question, top_k=5):
     if q.non_english:
         notes.append("Note: the database has English-language films only, so these are English films "
                      "that match the rest of the request.")
-    results = retrieve(q, question)
+    results = search_both(q, question, top_k)
     if not results and q.min_rating:
         notes.append(f"Note: no matches were rated {q.min_rating}+, so the rating rule was relaxed.")
         q.min_rating = None
-        results = retrieve(q, question)
+        results = search_both(q, question, top_k)
     if not results and (q.min_year or q.max_year):
         if q.min_year and q.min_year > LATEST_YEAR:
             notes.append(f"Note: the database only has films up to {LATEST_YEAR}, so the year was dropped.")
         else:
             notes.append("Note: no matches in those years, so the year rule was dropped.")
         q.min_year = q.max_year = None
-        results = retrieve(q, question)
-    results = sorted(results, key=lambda r: r.metadata["rating"], reverse=True)[:top_k]
+        results = search_both(q, question, top_k)
     return results, " ".join(notes)
 
 
 def find_movie_by_title(title):
-    """Find a movie by title. If several share the title, pick the best-known (most votes)."""
-    exact = MetadataFilters(filters=[MetadataFilter(key="title", value=title)])
-    hits = index.as_retriever(similarity_top_k=10, filters=exact).retrieve(title)
-    if not hits:  # try case differences, e.g. 'the matrix' vs 'The Matrix'
-        hits = [r for r in index.as_retriever(similarity_top_k=10).retrieve(title)
-                if r.metadata["title"].lower() == title.lower()]
+    """Find one movie by name: exact title first, else titles containing the words; best-known wins."""
+    ids = title_ids(title, limit=6)
+    if not ids:
+        return None, []
+    hits = fetch_by_ids(ids[:1], text=title)
     if not hits:
         return None, []
-    hits = sorted(hits, key=lambda r: r.metadata["vote_count"], reverse=True)
-    return hits[0], hits[1:]
+    others = CATALOG[CATALOG["tmdb_id"].isin(ids[1:])].sort_values("vote_count", ascending=False)
+    return hits[0], [f"{t} ({y})" for t, y in zip(others["title"], others["year"])]
 
 
 # ---------- Block 8: Where to watch (TMDB API, Malaysia) ----------
@@ -248,7 +288,7 @@ def recommend(question):
         if hit is None:
             return (f"I couldn't find \"{q.movie_title}\" in my database (English films up to {LATEST_YEAR} "
                     "with at least 100 votes). Try another title, or ask me for recommendations."), []
-        other_versions = ", ".join(f"{r.metadata['title']} ({r.metadata['year']})" for r in others)
+        other_versions = ", ".join(others)
         answer = llm.predict(
             DETAILS_PROMPT, question=question, movie=format_movies([hit]),
             others=other_versions or "none",
@@ -265,7 +305,7 @@ def recommend(question):
 
 # ---------- Block 11: Quick test (only when run directly) ----------
 if __name__ == "__main__":
-    for question in ["war movie from 2025", "best Korean drama", "tell me about Titanic", "hi there"]:
+    for question in ["Avengers", "Avenger movies", "tell me about Titanic", "something feel-good for tonight"]:
         print("Q:", question)
         answer, movies = recommend(question)
         print(answer)

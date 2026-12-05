@@ -1,0 +1,272 @@
+"""Movie recommender: question -> filters -> search -> where to watch -> answer."""
+
+# ---------- Block 1: Tools ----------
+import os
+from functools import lru_cache
+from pathlib import Path
+from typing import List, Optional
+
+import chromadb
+import pandas as pd
+import requests
+from dotenv import load_dotenv
+from pydantic import BaseModel, Field
+from llama_index.core import VectorStoreIndex
+from llama_index.core.prompts import PromptTemplate
+from llama_index.core.vector_stores import MetadataFilters, MetadataFilter, FilterOperator
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.llms.openai_like import OpenAILike
+from llama_index.vector_stores.chroma import ChromaVectorStore
+
+# ---------- Block 2: Settings ----------
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+DB_PATH = ROOT / "chroma_db"
+COLLECTION = "movies"
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"
+COUNTRY = "MY"  # Malaysia, for where-to-watch
+TMDB_API_KEY = os.getenv("TMDB_API_KEY")
+
+# Facts about the data, read once so the messages stay correct after any data update
+_years = pd.read_csv(ROOT / "data/movies_clean.csv", usecols=["year"])["year"]
+LATEST_YEAR = int(_years.max())
+MOVIE_COUNT = len(_years)
+
+# ---------- Block 3: Connect the LLM and load the index (once) ----------
+# On a cloud server the index isn't in the GitHub repo (too big), so download it
+# from the Hugging Face dataset repo the first time the app starts.
+INDEX_REPO = os.getenv("HF_INDEX_REPO")
+if INDEX_REPO and not (DB_PATH / "chroma.sqlite3").exists():
+    from huggingface_hub import snapshot_download
+    print("Downloading the movie index from Hugging Face:", INDEX_REPO)
+    snapshot_download(repo_id=INDEX_REPO, repo_type="dataset", local_dir=str(DB_PATH))
+
+llm = OpenAILike(
+    model=os.getenv("LLM_MODEL"),
+    api_base=os.getenv("LLM_BASE_URL"),
+    api_key=os.getenv("LLM_API_KEY"),
+    is_chat_model=True,
+    temperature=0,
+)
+
+client = chromadb.PersistentClient(path=str(DB_PATH))
+collection = client.get_collection(COLLECTION)
+index = VectorStoreIndex.from_vector_store(
+    ChromaVectorStore(chroma_collection=collection),
+    embed_model=HuggingFaceEmbedding(model_name=EMBED_MODEL),
+)
+
+
+# ---------- Block 4: The form the LLM fills ----------
+class MovieQuery(BaseModel):
+    is_movie_request: bool = Field(
+        True, description="False if the message is not asking for movie suggestions (e.g. 'hi', weather, maths)"
+    )
+    movie_title: Optional[str] = Field(
+        None, description="If the user asks about ONE specific movie (e.g. 'tell me about Titanic'), its title. Otherwise empty."
+    )
+    non_english: bool = Field(
+        False, description="True if the user asks for non-English films, e.g. Korean, Bollywood, Japanese, French"
+    )
+    genres: List[str] = Field(default_factory=list, description="Genres asked for, from the allowed list")
+    min_year: Optional[int] = Field(None, description="Earliest release year")
+    max_year: Optional[int] = Field(None, description="Latest release year")
+    min_rating: Optional[float] = Field(None, description="Minimum rating out of 10")
+    search_text: str = Field(
+        "",
+        description="A short description of the kind of story to search by meaning, "
+                    "e.g. 'uplifting heartwarming story with a happy ending'. Never leave empty.",
+    )
+
+
+# ---------- Block 5: The prompts ----------
+FILTER_PROMPT = PromptTemplate(
+    "Turn the user's movie request into search filters.\n"
+    "Allowed genres: Action, Adventure, Animation, Comedy, Crime, Documentary, Drama, "
+    "Family, Fantasy, History, Horror, Music, Mystery, Romance, Science Fiction, "
+    "TV Movie, Thriller, War, Western.\n"
+    "Rules:\n"
+    "- 'good' means rating 7. 'highly rated' or 'best' means rating 7.5.\n"
+    "- 'the 90s' means 1990 to 1999.\n"
+    "- Leave genres, years and rating empty if the user did not mention them.\n"
+    "- Only add a genre if the user names it or clearly means it ('scary' = Horror, 'funny' = Comedy).\n"
+    "- search_text must NEVER be empty. Write it as a short description of the kind of story, "
+    "e.g. 'feel-good' -> 'uplifting heartwarming story with a happy ending', "
+    "'funny action' -> 'action-packed comedy with jokes and fights'.\n"
+    "- Questions about one specific movie ('tell me about Titanic') ARE movie requests: put the title in movie_title.\n"
+    "- If the user asks for non-English films (Korean, Bollywood, anime...), set non_english to true "
+    "and still fill genres and search_text.\n"
+    "- Set is_movie_request to false only if the message is not about movies at all.\n"
+    "Request: {question}"
+)
+
+ANSWER_PROMPT = PromptTemplate(
+    "You are a friendly movie recommender.\n"
+    "The user asked: {question}\n"
+    "{note}\n"
+    "Candidate movies from our database:\n"
+    "{movies}\n\n"
+    "Rules:\n"
+    "- Recommend ONLY movies from this list. Never add other movies.\n"
+    "- Use only facts given in the list (plot, director, cast, rating, where to watch). "
+    "Do not add outside facts, quotes or reviews.\n"
+    "- Write the answer directly. Do not describe your reasoning, and apologise at most once.\n"
+    "- Skip any movie that clearly does not fit the request.\n"
+    "- For each pick write: **Title (year)**, rating, one sentence on why it fits, and where to watch.\n"
+    "- If there is a note above, start with it in one short sentence.\n"
+    "- If none fit, say so kindly and suggest a different way to ask.\n"
+    "- Keep it short and friendly."
+)
+
+NOT_MOVIE_REPLY = (
+    f"Hi! I recommend movies from a database of {MOVIE_COUNT:,} English films (up to {LATEST_YEAR}). "
+    "Try asking something like *a feel-good comedy for tonight* or *highly rated sci-fi from the 90s*."
+)
+
+
+DETAILS_PROMPT = PromptTemplate(
+    "You are a friendly movie guide.\n"
+    "The user asked: {question}\n"
+    "The movie from our database:\n"
+    "{movie}\n"
+    "Other films with the same title: {others}\n\n"
+    "Rules:\n"
+    "- Describe this movie using only the facts given: title, year, genres, director, main cast, plot, "
+    "rating and where to watch.\n"
+    "- Do not add outside facts, trivia, quotes or reviews.\n"
+    "- If there are other films with the same title, mention them in one short line at the end.\n"
+    "- Keep it short and friendly, and end by asking if they want similar movies."
+)
+
+
+# ---------- Block 6: Form -> filter rules ----------
+def to_filters(q):
+    rules = []
+    for g in q.genres:
+        rules.append(MetadataFilter(key="genre_" + g.lower().replace(" ", "_"), value=1))
+    if q.min_year:
+        rules.append(MetadataFilter(key="year", value=q.min_year, operator=FilterOperator.GTE))
+    if q.max_year:
+        rules.append(MetadataFilter(key="year", value=q.max_year, operator=FilterOperator.LTE))
+    if q.min_rating:
+        rules.append(MetadataFilter(key="rating", value=q.min_rating, operator=FilterOperator.GTE))
+    return MetadataFilters(filters=rules) if rules else None
+
+
+# ---------- Block 7: Search (with fallback + sort by rating) ----------
+def retrieve(q, question):
+    retriever = index.as_retriever(similarity_top_k=15, filters=to_filters(q))
+    return retriever.retrieve(q.search_text or question)
+
+
+def understand(question):
+    """The LLM fills the MovieQuery form."""
+    return llm.structured_predict(MovieQuery, FILTER_PROMPT, question=question)
+
+
+def find_movies(q, question, top_k=5):
+    """Search with filters. If nothing is found, relax rules one at a time and note it."""
+    notes = []
+    if q.non_english:
+        notes.append("Note: the database has English-language films only, so these are English films "
+                     "that match the rest of the request.")
+    results = retrieve(q, question)
+    if not results and q.min_rating:
+        notes.append(f"Note: no matches were rated {q.min_rating}+, so the rating rule was relaxed.")
+        q.min_rating = None
+        results = retrieve(q, question)
+    if not results and (q.min_year or q.max_year):
+        if q.min_year and q.min_year > LATEST_YEAR:
+            notes.append(f"Note: the database only has films up to {LATEST_YEAR}, so the year was dropped.")
+        else:
+            notes.append("Note: no matches in those years, so the year rule was dropped.")
+        q.min_year = q.max_year = None
+        results = retrieve(q, question)
+    results = sorted(results, key=lambda r: r.metadata["rating"], reverse=True)[:top_k]
+    return results, " ".join(notes)
+
+
+def find_movie_by_title(title):
+    """Find a movie by title. If several share the title, pick the best-known (most votes)."""
+    exact = MetadataFilters(filters=[MetadataFilter(key="title", value=title)])
+    hits = index.as_retriever(similarity_top_k=10, filters=exact).retrieve(title)
+    if not hits:  # try case differences, e.g. 'the matrix' vs 'The Matrix'
+        hits = [r for r in index.as_retriever(similarity_top_k=10).retrieve(title)
+                if r.metadata["title"].lower() == title.lower()]
+    if not hits:
+        return None, []
+    hits = sorted(hits, key=lambda r: r.metadata["vote_count"], reverse=True)
+    return hits[0], hits[1:]
+
+
+# ---------- Block 8: Where to watch (TMDB API, Malaysia) ----------
+@lru_cache(maxsize=2000)
+def where_to_watch(tmdb_id):
+    if not TMDB_API_KEY:
+        return "unknown"
+    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}/watch/providers"
+    try:
+        resp = requests.get(url, params={"api_key": TMDB_API_KEY}, timeout=5)
+        resp.raise_for_status()
+        here = resp.json().get("results", {}).get(COUNTRY, {})
+    except requests.RequestException:
+        return "unknown"
+    stream = [p["provider_name"] for p in here.get("flatrate", [])]
+    if stream:
+        return "Stream: " + ", ".join(stream)
+    rent_buy = [p["provider_name"] for p in here.get("rent", []) + here.get("buy", [])]
+    if rent_buy:
+        return "Rent/buy: " + ", ".join(dict.fromkeys(rent_buy))
+    return "Not on streaming in Malaysia right now"
+
+
+# ---------- Block 9: Write the movie list for the LLM ----------
+def format_movies(results):
+    lines = []
+    for i, r in enumerate(results, start=1):
+        m = r.metadata
+        lines.append(
+            f"{i}. {r.node.get_content()}\n"
+            f"   Rating: {m['rating']}/10\n"
+            f"   Where to watch: {where_to_watch(m['tmdb_id'])}"
+        )
+    return "\n\n".join(lines)
+
+
+# ---------- Block 10: The main function ----------
+def recommend(question):
+    """Question in -> (answer text, list of movies found) out."""
+    q = understand(question)
+
+    # Not about movies
+    if not q.is_movie_request:
+        return NOT_MOVIE_REPLY, []
+
+    # About one specific movie
+    if q.movie_title:
+        hit, others = find_movie_by_title(q.movie_title)
+        if hit is None:
+            return (f"I couldn't find \"{q.movie_title}\" in my database (English films up to {LATEST_YEAR} "
+                    "with at least 100 votes). Try another title, or ask me for recommendations."), []
+        other_versions = ", ".join(f"{r.metadata['title']} ({r.metadata['year']})" for r in others)
+        answer = llm.predict(
+            DETAILS_PROMPT, question=question, movie=format_movies([hit]),
+            others=other_versions or "none",
+        )
+        return answer, [hit]
+
+    # Recommendations
+    results, note = find_movies(q, question)
+    if not results:
+        return "I couldn't find any movies matching that. Try fewer conditions, for example a different genre.", []
+    answer = llm.predict(ANSWER_PROMPT, question=question, note=note, movies=format_movies(results))
+    return answer, results
+
+
+# ---------- Block 11: Quick test (only when run directly) ----------
+if __name__ == "__main__":
+    for question in ["war movie from 2025", "best Korean drama", "tell me about Titanic", "hi there"]:
+        print("Q:", question)
+        answer, movies = recommend(question)
+        print(answer)
+        print("-" * 60)

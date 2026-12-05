@@ -1,0 +1,7 @@
+.env
+data/raw/
+chroma_db/
+__pycache__/
+.ipynb_checkpoints/
+.idea/
+.venv/

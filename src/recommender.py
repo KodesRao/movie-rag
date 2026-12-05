@@ -239,25 +239,50 @@ def find_movie_by_title(title):
     return hits[0], [f"{t} ({y})" for t, y in zip(others["title"], others["year"])]
 
 
-# ---------- Block 8: Where to watch (TMDB API, Malaysia) ----------
+# ---------- Block 8: Poster + where to watch (one TMDB call per movie, cached) ----------
+POSTER_BASE = "https://image.tmdb.org/t/p/w342"
+
+
 @lru_cache(maxsize=2000)
-def where_to_watch(tmdb_id):
+def movie_extras(tmdb_id):
+    """Ask TMDB once per movie for its poster and Malaysian streaming services."""
     if not TMDB_API_KEY:
-        return "unknown"
-    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}/watch/providers"
+        return {"poster": None, "watch": "unknown"}
+    url = f"https://api.themoviedb.org/3/movie/{tmdb_id}"
     try:
-        resp = requests.get(url, params={"api_key": TMDB_API_KEY}, timeout=5)
+        resp = requests.get(url, params={"api_key": TMDB_API_KEY, "append_to_response": "watch/providers"},
+                            timeout=5)
         resp.raise_for_status()
-        here = resp.json().get("results", {}).get(COUNTRY, {})
+        data = resp.json()
     except requests.RequestException:
-        return "unknown"
+        return {"poster": None, "watch": "unknown"}
+
+    poster = POSTER_BASE + data["poster_path"] if data.get("poster_path") else None
+    here = data.get("watch/providers", {}).get("results", {}).get(COUNTRY, {})
     stream = [p["provider_name"] for p in here.get("flatrate", [])]
-    if stream:
-        return "Stream: " + ", ".join(stream)
     rent_buy = [p["provider_name"] for p in here.get("rent", []) + here.get("buy", [])]
-    if rent_buy:
-        return "Rent/buy: " + ", ".join(dict.fromkeys(rent_buy))
-    return "Not on streaming in Malaysia right now"
+    if stream:
+        watch = "Stream: " + ", ".join(stream)
+    elif rent_buy:
+        watch = "Rent/buy: " + ", ".join(dict.fromkeys(rent_buy))
+    else:
+        watch = "Not on streaming in Malaysia right now"
+    return {"poster": poster, "watch": watch}
+
+
+def where_to_watch(tmdb_id):
+    return movie_extras(tmdb_id)["watch"]
+
+
+def movie_cards(results):
+    """Simple dicts for the app to draw poster cards."""
+    cards = []
+    for r in results:
+        m = r.metadata
+        extras = movie_extras(m["tmdb_id"])
+        cards.append({"title": m["title"], "year": m["year"], "rating": m["rating"],
+                      "poster": extras["poster"], "watch": extras["watch"]})
+    return cards
 
 
 # ---------- Block 9: Write the movie list for the LLM ----------

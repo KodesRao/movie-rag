@@ -1,6 +1,6 @@
 import streamlit as st
 
-st.set_page_config(page_title="Movie Night Picker", page_icon="🎬")
+st.set_page_config(page_title="Movie Night Picker", page_icon="🎬", layout="centered")
 
 
 @st.cache_resource
@@ -18,23 +18,57 @@ EXAMPLES = [
     "Funny action movie",
     "Best sci-fi from the 90s",
 ]
+AVATARS = {"user": "🙂", "assistant": "🍿"}
+GITHUB_URL = "https://github.com/KodesRao/movie-rag"
 
+# ---------- Sidebar: what this is and how it works ----------
+with st.sidebar:
+    st.header("🎬 About")
+    st.write("An AI movie buddy that recommends films from plain-English requests "
+             "and shows where to watch them in Malaysia.")
+    st.subheader("How it works")
+    st.markdown(
+        "1. **Understand:** an LLM turns your request into filters (genre, years, rating)\n"
+        "2. **Search:** ChromaDB filters the movies, matches titles by name and plots by meaning\n"
+        "3. **Rank:** best matches first, with posters and streaming info from TMDB\n"
+        "4. **Answer:** the LLM writes a reply using only the movies it found"
+    )
+    st.subheader("Built with")
+    st.markdown("LlamaIndex · ChromaDB · BGE-small embeddings · ILMU GLM-5.3-flash · Streamlit")
+    st.markdown(f"[View the code on GitHub]({GITHUB_URL})")
+    st.caption(f"{engine.MOVIE_COUNT:,} English films up to {engine.LATEST_YEAR}. "
+               "Movie data from TMDB; streaming data from JustWatch. "
+               "This product uses the TMDB API but is not endorsed or certified by TMDB.")
+
+
+# ---------- Poster cards under an answer ----------
+def show_cards(cards):
+    if not cards:
+        return
+    cols = st.columns(len(cards))
+    for col, card in zip(cols, cards):
+        with col:
+            if card["poster"]:
+                st.markdown(f'<img src="{card["poster"]}" style="width:100%;border-radius:10px;">',
+                            unsafe_allow_html=True)
+            st.markdown(f"**{card['title']}** ({card['year']})  \n⭐ {card['rating']}")
+
+
+# ---------- Header ----------
 st.title("🎬 Movie Night Picker")
-st.caption(
-    f"Tell me what you're in the mood for and I'll suggest movies, with where to watch them in Malaysia. "
-    f"Covers {engine.MOVIE_COUNT:,} English films up to {engine.LATEST_YEAR}. "
-    "Movie data from TMDB; streaming data from JustWatch."
-)
+st.caption("Your AI movie buddy. Tell me your mood, a genre, a decade or a title, "
+           "and I'll find something to watch tonight.")
 
-# Chat history lives in session_state, so it survives Streamlit's reruns
+# ---------- Chat history (survives Streamlit's reruns) ----------
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
 for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
+    with st.chat_message(msg["role"], avatar=AVATARS[msg["role"]]):
         st.markdown(msg["content"])
+        show_cards(msg.get("cards", []))
 
-# Example buttons, shown only before the first question
+# ---------- Example buttons (before the first question) ----------
 clicked = None
 if not st.session_state.messages:
     cols = st.columns(2)
@@ -48,5 +82,8 @@ if prompt:
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.spinner("Finding movies..."):
         answer, movies = engine.recommend(prompt)
-    st.session_state.messages.append({"role": "assistant", "content": answer})
+        cards = engine.movie_cards(movies)
+        # Only show cards for movies the answer actually mentions
+        mentioned = [c for c in cards if f"{c['title']} ({c['year']})" in answer]
+    st.session_state.messages.append({"role": "assistant", "content": answer, "cards": mentioned})
     st.rerun()
